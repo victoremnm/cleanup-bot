@@ -1,0 +1,40 @@
+# Example: Configured for bonkbot-org/web-terminal structure
+#
+# This shows how to configure cleanup-bot for a Rust + Python monorepo
+# with crates/, bin/, and python/ directories.
+
+name: Dead Code Cleanup
+
+on:
+  schedule:
+    - cron: "15 3 * * 1"  # Weekly Monday 3:15 AM UTC
+  workflow_dispatch:
+
+jobs:
+  cleanup:
+    uses: victorem/cleanup-bot/.github/workflows/cleanup.yml@main
+    with:
+      # Rust workspace at repo root
+      rust_paths: "."
+
+      # Python test scripts
+      python_paths: "./python"
+
+      # No TypeScript
+      typescript_paths: ""
+
+      # Stale detection config
+      stale_days: 180  # 6 months for active project
+      stale_patterns: "*.py,*.rs,*.toml,*.json,*.sql"
+
+      # Exclusions matching existing .gitignore patterns
+      exclude_paths: "target,.venv,venv,service-data,logs,__pycache__,.git"
+
+      # Behavior
+      auto_fix: true
+      create_pr: true
+      pr_branch: "chore/dead-code-cleanup"
+      pr_labels: "maintenance,automated,bot"
+
+    secrets:
+      token: ${{ secrets.GITHUB_TOKEN }}

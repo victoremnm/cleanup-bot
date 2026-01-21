@@ -1,0 +1,48 @@
+# Example: How to use cleanup-bot in your repository
+#
+# Copy this file to your repo at: .github/workflows/cleanup.yml
+# Then customize the inputs for your project structure.
+
+name: Dead Code Cleanup
+
+on:
+  # Run weekly on Monday at 3:15 AM UTC (avoids peak times)
+  schedule:
+    - cron: "15 3 * * 1"
+
+  # Allow manual trigger
+  workflow_dispatch:
+
+jobs:
+  cleanup:
+    uses: victorem/cleanup-bot/.github/workflows/cleanup.yml@main
+    with:
+      # === Language Paths ===
+      # Set to empty string "" to skip that language
+
+      # Rust: Path to workspace root (where Cargo.toml is)
+      rust_paths: "."
+
+      # Python: Comma-separated paths to scan
+      python_paths: "./python,./scripts"
+
+      # TypeScript: Path to project root (where package.json is)
+      typescript_paths: ""  # Skip - no TypeScript in this repo
+
+      # === Stale File Detection ===
+      stale_days: 365
+      stale_patterns: "*.py,*.rs,*.json,*.csv,*.sql"
+
+      # === Behavior ===
+      auto_fix: true      # Apply fixes automatically
+      create_pr: true     # Create a PR (false = just report)
+
+      # === Exclusions ===
+      exclude_paths: "target,node_modules,.venv,venv,__pycache__,.git,migrations"
+
+      # === PR Settings ===
+      pr_branch: "chore/dead-code-cleanup"
+      pr_labels: "maintenance,automated"
+
+    secrets:
+      token: ${{ secrets.GITHUB_TOKEN }}

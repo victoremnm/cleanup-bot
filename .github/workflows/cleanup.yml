@@ -1,0 +1,335 @@
+# Reusable workflow for detecting and removing dead code across multilingual repos
+# Supports: Rust (cargo-machete), Python (deadcode), TypeScript (knip)
+#
+# Usage in your repo:
+#   jobs:
+#     cleanup:
+#       uses: <owner>/cleanup-bot/.github/workflows/cleanup.yml@main
+#       with:
+#         rust_paths: "."
+#         python_paths: "./python"
+#       secrets:
+#         token: ${{ secrets.GITHUB_TOKEN }}
+
+name: Dead Code Cleanup
+
+on:
+  workflow_call:
+    inputs:
+      # Language paths (empty = skip that language)
+      rust_paths:
+        description: "Path to Rust workspace root (where Cargo.toml is). Empty to skip."
+        type: string
+        default: ""
+      python_paths:
+        description: "Comma-separated paths to scan for Python. Empty to skip."
+        type: string
+        default: ""
+      typescript_paths:
+        description: "Path to TypeScript/JS project root (where package.json is). Empty to skip."
+        type: string
+        default: ""
+
+      # Stale file detection
+      stale_days:
+        description: "Days without commits to consider a file stale"
+        type: number
+        default: 365
+      stale_patterns:
+        description: "Glob patterns for stale file detection (comma-separated)"
+        type: string
+        default: "*.py,*.rs,*.ts,*.tsx,*.json,*.csv"
+
+      # Behavior
+      auto_fix:
+        description: "Apply auto-fixes where supported"
+        type: boolean
+        default: true
+      create_pr:
+        description: "Create a PR with changes (false = report only)"
+        type: boolean
+        default: true
+
+      # Exclusions
+      exclude_paths:
+        description: "Paths to exclude (comma-separated)"
+        type: string
+        default: "target,node_modules,.venv,venv,__pycache__,.git"
+
+      # PR settings
+      pr_branch:
+        description: "Branch name for the PR"
+        type: string
+        default: "chore/dead-code-cleanup"
+      pr_labels:
+        description: "Labels to apply to PR (comma-separated)"
+        type: string
+        default: "maintenance,automated"
+
+    secrets:
+      token:
+        description: "GitHub token for creating PRs"
+        required: true
+
+jobs:
+  detect-and-cleanup:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # Full history for stale file detection
+          token: ${{ secrets.token }}
+
+      # ============================================================
+      # RUST DETECTION
+      # ============================================================
+      - name: Setup Rust
+        if: inputs.rust_paths != ''
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-machete
+        if: inputs.rust_paths != ''
+        run: cargo install cargo-machete --locked
+
+      - name: Run cargo-machete (Rust)
+        if: inputs.rust_paths != ''
+        id: rust
+        working-directory: ${{ inputs.rust_paths }}
+        run: |
+          echo "## Rust - Unused Dependencies (cargo-machete)" > $GITHUB_WORKSPACE/rust-report.md
+          echo '```' >> $GITHUB_WORKSPACE/rust-report.md
+          cargo machete 2>&1 | tee -a $GITHUB_WORKSPACE/rust-report.md || true
+          echo '```' >> $GITHUB_WORKSPACE/rust-report.md
+
+          # Check if there are issues
+          if cargo machete 2>&1 | grep -q "unused"; then
+            echo "found=true" >> $GITHUB_OUTPUT
+          else
+            echo "found=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Apply Rust fixes
+        if: inputs.rust_paths != '' && inputs.auto_fix && steps.rust.outputs.found == 'true'
+        working-directory: ${{ inputs.rust_paths }}
+        run: |
+          cargo machete --fix || true
+
+      # ============================================================
+      # PYTHON DETECTION
+      # ============================================================
+      - name: Setup Python
+        if: inputs.python_paths != ''
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install deadcode
+        if: inputs.python_paths != ''
+        run: pip install deadcode
+
+      - name: Run deadcode (Python)
+        if: inputs.python_paths != ''
+        id: python
+        run: |
+          echo "## Python - Dead Code (deadcode)" > python-report.md
+          echo '```' >> python-report.md
+
+          # Convert comma-separated paths to space-separated
+          PATHS="${{ inputs.python_paths }}"
+          PATHS_ARRAY=(${PATHS//,/ })
+
+          # Convert exclude paths
+          EXCLUDES="${{ inputs.exclude_paths }}"
+          EXCLUDE_ARG=""
+          if [ -n "$EXCLUDES" ]; then
+            EXCLUDE_ARG="--exclude=${EXCLUDES//,/,}"
+          fi
+
+          # Run deadcode on each path
+          FOUND=false
+          for path in "${PATHS_ARRAY[@]}"; do
+            if [ -d "$path" ]; then
+              echo "=== Scanning: $path ===" >> python-report.md
+              OUTPUT=$(deadcode "$path" $EXCLUDE_ARG 2>&1 || true)
+              echo "$OUTPUT" >> python-report.md
+              if [ -n "$OUTPUT" ] && ! echo "$OUTPUT" | grep -q "No issues found"; then
+                FOUND=true
+              fi
+            fi
+          done
+
+          echo '```' >> python-report.md
+          echo "found=$FOUND" >> $GITHUB_OUTPUT
+
+      - name: Apply Python fixes
+        if: inputs.python_paths != '' && inputs.auto_fix && steps.python.outputs.found == 'true'
+        run: |
+          PATHS="${{ inputs.python_paths }}"
+          PATHS_ARRAY=(${PATHS//,/ })
+          EXCLUDES="${{ inputs.exclude_paths }}"
+          EXCLUDE_ARG=""
+          if [ -n "$EXCLUDES" ]; then
+            EXCLUDE_ARG="--exclude=${EXCLUDES//,/,}"
+          fi
+
+          for path in "${PATHS_ARRAY[@]}"; do
+            if [ -d "$path" ]; then
+              deadcode "$path" $EXCLUDE_ARG --fix || true
+            fi
+          done
+
+      # ============================================================
+      # TYPESCRIPT DETECTION
+      # ============================================================
+      - name: Setup Node
+        if: inputs.typescript_paths != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Run Knip (TypeScript)
+        if: inputs.typescript_paths != ''
+        id: typescript
+        working-directory: ${{ inputs.typescript_paths }}
+        run: |
+          echo "## TypeScript - Dead Code (knip)" > $GITHUB_WORKSPACE/typescript-report.md
+          echo '```' >> $GITHUB_WORKSPACE/typescript-report.md
+
+          # Run knip (npx will download if needed)
+          OUTPUT=$(npx knip 2>&1 || true)
+          echo "$OUTPUT" >> $GITHUB_WORKSPACE/typescript-report.md
+          echo '```' >> $GITHUB_WORKSPACE/typescript-report.md
+
+          # Check if issues found
+          if echo "$OUTPUT" | grep -qE "(unused|Unused)"; then
+            echo "found=true" >> $GITHUB_OUTPUT
+          else
+            echo "found=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Apply TypeScript fixes
+        if: inputs.typescript_paths != '' && inputs.auto_fix && steps.typescript.outputs.found == 'true'
+        working-directory: ${{ inputs.typescript_paths }}
+        run: |
+          npx knip --fix || true
+
+      # ============================================================
+      # STALE FILE DETECTION
+      # ============================================================
+      - name: Detect stale files
+        id: stale
+        run: |
+          echo "## Stale Files (>${{ inputs.stale_days }} days without changes)" > stale-report.md
+          echo "" >> stale-report.md
+          echo "These files haven't been modified in git for over ${{ inputs.stale_days }} days." >> stale-report.md
+          echo "Consider reviewing if they're still needed." >> stale-report.md
+          echo "" >> stale-report.md
+          echo '```' >> stale-report.md
+
+          CUTOFF_DATE=$(date -d "${{ inputs.stale_days }} days ago" +%s 2>/dev/null || date -v-${{ inputs.stale_days }}d +%s)
+          PATTERNS="${{ inputs.stale_patterns }}"
+          EXCLUDES="${{ inputs.exclude_paths }}"
+          FOUND_STALE=false
+
+          # Convert patterns to find args
+          IFS=',' read -ra PATTERN_ARRAY <<< "$PATTERNS"
+          IFS=',' read -ra EXCLUDE_ARRAY <<< "$EXCLUDES"
+
+          for pattern in "${PATTERN_ARRAY[@]}"; do
+            # Build exclude args for find
+            EXCLUDE_ARGS=""
+            for excl in "${EXCLUDE_ARRAY[@]}"; do
+              EXCLUDE_ARGS="$EXCLUDE_ARGS -path '*/$excl/*' -prune -o"
+            done
+
+            # Find files matching pattern
+            while IFS= read -r file; do
+              if [ -n "$file" ] && [ -f "$file" ]; then
+                # Get last commit timestamp for this file
+                LAST_COMMIT=$(git log -1 --format="%ct" -- "$file" 2>/dev/null || echo "0")
+                if [ "$LAST_COMMIT" != "0" ] && [ "$LAST_COMMIT" -lt "$CUTOFF_DATE" ]; then
+                  DAYS_AGO=$(( ($(date +%s) - LAST_COMMIT) / 86400 ))
+                  echo "${DAYS_AGO} days: $file" >> stale-report.md
+                  FOUND_STALE=true
+                fi
+              fi
+            done < <(eval "find . $EXCLUDE_ARGS -name '$pattern' -type f -print 2>/dev/null")
+          done
+
+          if [ "$FOUND_STALE" = "false" ]; then
+            echo "No stale files found." >> stale-report.md
+          fi
+
+          echo '```' >> stale-report.md
+          echo "found=$FOUND_STALE" >> $GITHUB_OUTPUT
+
+      # ============================================================
+      # COMBINE REPORTS & CREATE PR
+      # ============================================================
+      - name: Generate combined report
+        id: report
+        run: |
+          cat > combined-report.md << 'HEADER'
+          # Dead Code Cleanup Report
+
+          This PR was automatically generated by [cleanup-bot](https://github.com/victorem/cleanup-bot).
+
+          HEADER
+
+          # Add each report if it exists
+          [ -f rust-report.md ] && cat rust-report.md >> combined-report.md && echo "" >> combined-report.md
+          [ -f python-report.md ] && cat python-report.md >> combined-report.md && echo "" >> combined-report.md
+          [ -f typescript-report.md ] && cat typescript-report.md >> combined-report.md && echo "" >> combined-report.md
+          [ -f stale-report.md ] && cat stale-report.md >> combined-report.md && echo "" >> combined-report.md
+
+          cat >> combined-report.md << 'FOOTER'
+          ---
+
+          ## What to review
+
+          1. **Auto-fixed changes**: Review the diff to ensure no false positives
+          2. **Stale files**: Manually decide if these should be deleted or kept
+          3. **Unfixable items**: Some dead code requires manual removal
+
+          ## Actions
+
+          - Merge if changes look correct
+          - Close if this is a false positive (consider updating exclusions)
+          FOOTER
+
+          # Check if any changes were made
+          if git diff --quiet; then
+            echo "has_changes=false" >> $GITHUB_OUTPUT
+          else
+            echo "has_changes=true" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Create Pull Request
+        if: inputs.create_pr && steps.report.outputs.has_changes == 'true'
+        uses: peter-evans/create-pull-request@v6
+        with:
+          token: ${{ secrets.token }}
+          commit-message: "chore: remove dead code (automated cleanup)"
+          title: "🧹 Dead Code Cleanup"
+          body-path: combined-report.md
+          branch: ${{ inputs.pr_branch }}
+          delete-branch: true
+          labels: ${{ inputs.pr_labels }}
+
+      - name: Upload report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cleanup-report
+          path: |
+            combined-report.md
+            rust-report.md
+            python-report.md
+            typescript-report.md
+            stale-report.md
+          retention-days: 30
