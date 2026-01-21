@@ -130,6 +130,7 @@ def main() -> int:
 
     if args.json:
         import json
+
         output = [{"file": f, "days_stale": d} for f, d in stale_files]
         print(json.dumps(output, indent=2))
     else:
